@@ -5321,6 +5321,10 @@ static void ggml_hexagon_dump_expert_trace_v2(
         if (!weights || !ids) continue;
         int layer = -1;
         if (sscanf(weights->name, "blk.%d.", &layer) != 1 || layer < 0) continue;
+        // Prefill is intentionally outside this decoder-only trace contract.
+        // Do not emit a trace-skip error for unsupported multi-token graphs;
+        // the oracle cannot assume these represent missing decode experts.
+        if (ids->ne[1] != 1) continue;
         // Only mono-token, contiguous rank vectors. Host-readable buffers are
         // fetched through the backend interface; no direct HTP pointer reads.
         if (ids->type != GGML_TYPE_I32 || ids->ne[0] <= 0 ||
