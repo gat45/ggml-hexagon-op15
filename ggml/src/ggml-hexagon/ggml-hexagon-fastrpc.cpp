@@ -184,6 +184,7 @@ struct ggml_backend_hexagon_context {
     std::vector<ion_pool_region> ion_regions;   // region tracking for mempool free-space management
 
     // FastRPC call statistics
+    uint64_t expert_trace_graph_index = 0;     // diagnostic graph ordinal, never token index
     uint64_t rpc_batch_call_count;              // total ggml_htp_execute_batch calls
     int64_t  cumulative_graph_us;               // cumulative graph inference duration
     int64_t  last_graph_end_us;                 // wall clock of last graph end (to measure gap)
@@ -5290,6 +5291,91 @@ static void ggml_backend_hexagon_free(ggml_backend_t backend) {
     GGMLHEXAGON_LOG_DEBUG("leave %s", __func__ );
 }
 
+// Diagnostic-only trace: decode router IDs only after successful HTP
+// completion and mirror copyback. bb586174's pre-execute src[2]->data
+// dereference can return stale IDs. Never invent I/O or cache statistics.
+static std::string ggml_hexagon_expert_trace_sanitize(const char * input) {
+    std::string out;
+    if (!input) return out;
+    for (size_t i = 0; input[i] && i < 96; ++i) {
+        const unsigned char c = (unsigned char) input[i];
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || c == '_' || c == '-' || c == '.') {
+            out += (char) c;
+        } else {
+            out += '_';
+        }
+    }
+    return out;
+}
+
+static void ggml_hexagon_dump_expert_trace_v2(
+    const ggml_cgraph * graph, uint64_t graph_index) {
+    const std::string run_id = ggml_hexagon_expert_trace_sanitize(
+        g_hexagon_appcfg.expert_trace_run_id.c_str());
+    for (int op_index = 0; op_index < graph->n_nodes; ++op_index) {
+        const ggml_tensor * op = graph->nodes[op_index];
+        if (!op || op->op != GGML_OP_MUL_MAT_ID) continue;
+        const ggml_tensor * weights = op->src[0];
+        const ggml_tensor * ids = op->src[2];
+        if (!weights || !ids) continue;
+        int layer = -1;
+        if (sscanf(weights->name, "blk.%d.", &layer) != 1 || layer < 0) continue;
+        // Prefill is intentionally outside this decoder-only trace contract.
+        // Do not emit a trace-skip error for unsupported multi-token graphs;
+        // the oracle cannot assume these represent missing decode experts.
+        if (ids->ne[1] != 1) continue;
+        // Only mono-token, contiguous rank vectors. Host-readable buffers are
+        // fetched through the backend interface; no direct HTP pointer reads.
+        if (ids->type != GGML_TYPE_I32 || ids->ne[0] <= 0 ||
+            ids->ne[0] > 256 || ids->ne[1] != 1 || ids->ne[2] != 1 ||
+            ids->ne[3] != 1 || !ggml_is_contiguous(ids) ||
+            !ids->data || !ids->buffer || weights->ne[2] <= 0) {
+            fprintf(stderr,
+                "ggml-moe: expert-trace-skip {\"schema_version\":2,"
+                "\"run_id\":\"%s\",\"graph_index\":%llu,"
+                "\"op_index\":%d,\"physical_layer\":%d,"
+                "\"reason\":\"unreadable_ids_layout_or_buffer\"}\n",
+                run_id.c_str(), (unsigned long long) graph_index, op_index, layer);
+            continue;
+        }
+        const size_t count = (size_t) ids->ne[0];
+        std::vector<int32_t> expert_ids(count);
+        ggml_backend_tensor_get(ids, expert_ids.data(), 0, count * sizeof(int32_t));
+        bool valid = true;
+        for (const int32_t id : expert_ids) {
+            if (id < 0 || (int64_t) id >= weights->ne[2]) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) {
+            fprintf(stderr,
+                "ggml-moe: expert-trace-skip {\"schema_version\":2,"
+                "\"run_id\":\"%s\",\"graph_index\":%llu,"
+                "\"op_index\":%d,\"physical_layer\":%d,"
+                "\"reason\":\"invalid_expert_id\"}\n",
+                run_id.c_str(), (unsigned long long) graph_index, op_index, layer);
+            continue;
+        }
+        const std::string tensor_name = ggml_hexagon_expert_trace_sanitize(weights->name);
+        for (size_t rank = 0; rank < count; ++rank) {
+            fprintf(stderr,
+                "ggml-moe: expert-trace {\"schema_version\":2,"
+                "\"source\":\"post_htp_readback\",\"run_id\":\"%s\","
+                "\"graph_index\":%llu,\"op_index\":%d,"
+                "\"physical_layer\":%d,\"layer\":%d,"
+                "\"expert_id\":%d,\"rank\":%zu,\"top_k\":%zu,"
+                "\"tensor_name\":\"%s\",\"expert_stride_bytes\":%zu,"
+                "\"hit\":null,\"cache_tier\":null,\"loaded_bytes\":null,"
+                "\"htp_compute_us\":null}\n",
+                run_id.c_str(), (unsigned long long) graph_index, op_index,
+                layer, layer, expert_ids[rank], rank, count,
+                tensor_name.c_str(), weights->nb[2]);
+        }
+    }
+}
+
 static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status result             = GGML_STATUS_SUCCESS;
     int64_t begin_time                  = ggml_time_us();
@@ -5341,48 +5427,10 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
     // track per-graph node statistics (what ggml core assigned to this backend)
     ctx->total_nodes_processed += graph_n_nodes;
 
-    // ---- MoE expert-trace (portage du patch dspqueue bb586174) ----
-    // Émet les mêmes événements JSON `ggml-moe: expert-trace {...}` que la
-    // variante dspqueue, piloté par GGML_EXPERT_TRACE / GGML_EXPERT_TRACE_RUN_ID.
-    // Sans token_index par-token (pas d'état de décodage ici), la valeur 0
-    // est explicite dans le champ run_id pour le parseur côté harness.
-    if (g_hexagon_appcfg.expert_trace) {
-        // Itération directe de cgraph->nodes : disponible à CHAQUE appel
-        // (cache-hit ou miss), avec les ids du token courant. supported_nodes
-        // n'est rempli qu'en cache-miss et serait vide en décodage.
-        for (int i = 0; i < cgraph->n_nodes; i++) {
-            ggml_tensor * node = cgraph->nodes[i];
-            if (!node || node->op != GGML_OP_MUL_MAT_ID) {
-                continue;
-            }
-            const ggml_tensor * weights = node->src[0];
-            const ggml_tensor * ids     = node->src[2];
-            if (!weights || !ids || ids->type != GGML_TYPE_I32 || !ids->data
-                || ids->ne[1] != 1) {
-                continue;
-            }
-            int layer = -1;
-            if (sscanf(weights->name, "blk.%d.", &layer) != 1) {
-                continue;
-            }
-            const int32_t * expert_ids = static_cast<const int32_t *>(ids->data);
-            const size_t requested_bytes = weights->nb[2];
-            for (int64_t rank = 0; rank < ids->ne[0]; ++rank) {
-                // stderr direct (comme GGML_LOG_DEBUG côté dspqueue) : la
-                // capture harness lit le log bench (stdout/stderr redirigés),
-                // pas logcat ; et la macro DEBUG est vide en Release (NDEBUG).
-                fprintf(stderr,
-                    "ggml-moe: expert-trace {\"run_id\":\"%s\",\"token_index\":0,"
-                    "\"layer\":%d,\"expert_id\":%d,\"rank\":%lld,\"hit\":false,"
-                    "\"cache_tier\":\"none\",\"tensor_name\":\"%s\","
-                    "\"requested_bytes\":%zu,\"loaded_bytes\":%zu,"
-                    "\"htp_compute_us\":0}\n",
-                    g_hexagon_appcfg.expert_trace_run_id.c_str(), layer,
-                    expert_ids[rank], (long long) rank, weights->name,
-                    requested_bytes, requested_bytes);
-            }
-        }
-    }
+    // Trace ID advances per graph, not per token. A recurrent token can
+    // invoke this backend several times and revisit the same physical layer.
+    const uint64_t expert_trace_graph_index = g_hexagon_appcfg.expert_trace
+        ? ctx->expert_trace_graph_index++ : 0;
     if (ctx->min_nodes_per_graph == 0 || graph_n_nodes < ctx->min_nodes_per_graph) {
         ctx->min_nodes_per_graph = graph_n_nodes;
     }
@@ -6295,6 +6343,11 @@ static enum ggml_status ggmlhexagon_backend_graph_compute_batch(ggml_backend_t b
             uint32_t max_len = kv.second.second;
             memmove(orig_data, (const char *)ctx->rpc_mempool + moff, max_len);
         }
+    }
+
+    if (g_hexagon_appcfg.expert_trace && hexagon_error == AEE_SUCCESS) {
+        // After synchronous FastRPC and copyback, before buffer cleanup.
+        ggml_hexagon_dump_expert_trace_v2(cgraph, expert_trace_graph_index);
     }
 
     // free temp regions (mirrors, batch desc); erase in descending order so
